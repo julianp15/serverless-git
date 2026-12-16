@@ -1,0 +1,76 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  serverless-git (POC): an S3 bucket holding Git repos and one Lambda that is the
+  only writer of refs. Build with scripts/package_lambda.sh, then sam deploy.
+  NOT deployed by this repo; review before using.
+
+Parameters:
+  BucketName:
+    Type: String
+    Description: Globally unique S3 bucket name for repo storage
+
+Resources:
+  RepoBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref BucketName
+      VersioningConfiguration:
+        Status: Enabled          # old ref values are recoverable
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  RefUpdaterFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: s3l-ref-updater
+      CodeUri: build/lambda/
+      Handler: handler.handler
+      Runtime: python3.12
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          BUCKET: !Ref RepoBucket
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref RepoBucket
+
+  # Attach this to the IAM users/roles that should be able to push.
+  # Clients can read everything and upload packs + commit index entries,
+  # but can NOT write refs/ or HEAD directly: only the Lambda can.
+  GitClientPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: [s3:ListBucket]
+            Resource: !GetAtt RepoBucket.Arn
+          - Effect: Allow
+            Action: [s3:GetObject]
+            Resource: !Sub "${RepoBucket.Arn}/*"
+          - Effect: Allow
+            Action: [s3:PutObject]
+            Resource:
+              - !Sub "${RepoBucket.Arn}/*/packs/*"
+              - !Sub "${RepoBucket.Arn}/*/commits/*"
+          - Effect: Allow
+            Action: [lambda:InvokeFunction]
+            Resource: !GetAtt RefUpdaterFunction.Arn
+
+Outputs:
+  Bucket:
+    Value: !Ref RepoBucket
+  RefUpdater:
+    Value: !Ref RefUpdaterFunction
+  ClientPolicyArn:
+    Value: !Ref GitClientPolicy

@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "serverless-git"
+version = "0.1.0"
+description = "Proof of concept: Git hosting on S3 + Lambda, no servers"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = ["boto3>=1.35.36"]
+
+[project.optional-dependencies]
+test = ["pytest", "moto[s3]>=5.0"]
+
+[project.scripts]
+git-remote-s3l = "s3l.helper:main"
+
+[tool.setuptools]
+packages = ["s3l"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning", "ignore:Boto3 will no longer support"]
