@@ -61,12 +61,18 @@ def test_non_fast_forward_push_rejected(tmp_path, git_env):
     commit(a, "a.txt", "from a\n")
     run(a, "git", "push", "-q", "origin", "main")
     commit(b, "b.txt", "from b\n")
+    incoming = tmp_path / "buckets" / "test-bucket" / "incoming" / "team" / "demo"
+    uploads_before = len(list(incoming.iterdir()))
     with pytest.raises(subprocess.CalledProcessError) as exc:
         run(b, "git", "push", "-q", "origin", "main")
-    assert "rejected" in exc.value.stderr or "error" in exc.value.stderr
+    assert "fetch first" in exc.value.stderr
+    # refused on the client before uploading anything
+    assert len(list(incoming.iterdir())) == uploads_before
 
     run(b, "git", "pull", "-q", "--rebase", "origin", "main")
-    run(b, "git", "push", "-q", "origin", "main")
+    pushed = subprocess.run(["git", "push", "origin", "main"], cwd=b, check=True,
+                            stderr=subprocess.PIPE, text=True).stderr
+    assert "1 new commit)" in pushed  # only the rebased commit, not the whole history
     assert run(b, "git", "rev-parse", "HEAD") == run(b, "git", "ls-remote", "origin", "main").split()[0]
 
 

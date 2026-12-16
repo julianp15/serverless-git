@@ -37,6 +37,10 @@ PIECE_SIZE = int(os.environ.get("S3L_PIECE_SIZE", 64 * 1024 * 1024))
 PART_SIZE = int(os.environ.get("S3L_PART_SIZE", DEFAULT_PART_SIZE))
 
 
+def plural(n: int, word: str) -> str:
+    return "%d %s%s" % (n, word, "" if n == 1 else "s")
+
+
 def log(msg: str) -> None:
     sys.stderr.write("s3l: %s\n" % msg)
     sys.stderr.flush()
@@ -173,7 +177,7 @@ class Helper:
             seen |= names
             fetched += 1
         if fetched:
-            log("fetched %d pack(s)" % fetched)
+            log("fetched %s" % plural(fetched, "pack"))
         self.write("\n")
 
     # ---- push --------------------------------------------------------------
@@ -198,13 +202,18 @@ class Helper:
                 with open(path, "rb") as f:
                     self.storage.put_file(incoming_prefix(self.repo, push_id) + name, f, part_size=PART_SIZE)
                 packs.append({"name": name, "pieces": pieces})
-                log("uploaded %s: %d objects, %d bytes, %d piece(s)"
-                    % (name, len(objs), os.path.getsize(path), len(pieces)))
+                log("uploaded %s: %s, %s KB, %s"
+                    % (name, plural(len(objs), "object"), format(os.path.getsize(path) // 1024 or 1, ","),
+                       plural(len(pieces), "piece")))
         return packs
 
     def cmd_push(self, lines: List[str]) -> None:
         remote = read_state(self.storage, self.repo)[0]["refs"]
-        have = sorted({sha for sha in remote.values() if local_has(sha)})
+        # Commits the server already has: its refs we have locally, plus what we
+        # fetched from this remote before (published packs are never removed
+        # while referenced, so those objects are still there).
+        tracking = git("for-each-ref", "--format=%(objectname)", "refs/remotes/%s/" % self.remote)
+        have = sorted({sha for sha in remote.values() if local_has(sha)} | set(tracking.decode().split()))
         updates, replies = [], {}
         for line in lines:
             spec = line[len("push "):]
@@ -220,7 +229,22 @@ class Helper:
             except Exception as e:  # noqa: BLE001 - report to git
                 replies[dst] = "error %s %s" % (dst, str(e).replace("\n", " "))
                 continue
-            updates.append({"ref": dst, "old": remote.get(dst, ZERO), "new": new, "force": force})
+            old = remote.get(dst, ZERO)
+            # Cheap checks before uploading anything (the server checks again):
+            if old != ZERO and not force:
+                if not local_has(old):
+                    replies[dst] = "error %s fetch first: the remote has commits you don't" % dst
+                    continue
+                if subprocess.run(["git", "merge-base", "--is-ancestor", old, new]).returncode != 0:
+                    replies[dst] = "error %s non-fast-forward" % dst
+                    continue
+            updates.append({"ref": dst, "old": old, "new": new, "force": force})
+
+        if updates and replies:
+            # Pushes are all-or-nothing: if any branch was refused, push none.
+            for u in updates:
+                replies[u["ref"]] = "error %s not pushed: another branch in this push was refused" % u["ref"]
+            updates = []
 
         if updates:
             push_id = uuid.uuid4().hex

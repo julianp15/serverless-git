@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 640" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Two pushes race to move main. S3's conditional write lets exactly one win; the other re-reads and is refused.</title>
+  <style>
+    .bg { fill: #ffffff; } .t { fill: #0f172a; } .m { fill: #64748b; }
+    .code { font-family: ui-monospace, 'SF Mono', Menlo, monospace; }
+    .lane { stroke: #cbd5e1; stroke-dasharray: 4 6; stroke-width: 2; }
+    .a { fill: #eff6ff; stroke: #3b82f6; } .at { fill: #1d4ed8; } .as { stroke: #3b82f6; } .af { fill: #3b82f6; }
+    .b { fill: #fdf4ff; stroke: #a855f7; } .bt { fill: #7e22ce; } .bs { stroke: #a855f7; } .bf { fill: #a855f7; }
+    .s { fill: #f0fdf4; stroke: #16a34a; } .st { fill: #15803d; } .ss { stroke: #16a34a; } .sf { fill: #16a34a; }
+    .ok { fill: #dcfce7; stroke: #16a34a; } .okt { fill: #15803d; }
+    .no { fill: #fee2e2; stroke: #dc2626; } .not { fill: #b91c1c; }
+    .note { fill: #f8fafc; stroke: #e2e8f0; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #0b1020; } .t { fill: #e2e8f0; } .m { fill: #94a3b8; }
+      .lane { stroke: #334155; }
+      .a { fill: #0b1a33; stroke: #60a5fa; } .at { fill: #93c5fd; } .as { stroke: #60a5fa; } .af { fill: #60a5fa; }
+      .b { fill: #1f0b2e; stroke: #c084fc; } .bt { fill: #d8b4fe; } .bs { stroke: #c084fc; } .bf { fill: #c084fc; }
+      .s { fill: #0a2015; stroke: #4ade80; } .st { fill: #86efac; } .ss { stroke: #4ade80; } .sf { fill: #4ade80; }
+      .ok { fill: #0a2a17; stroke: #4ade80; } .okt { fill: #86efac; }
+      .no { fill: #2e0b0b; stroke: #f87171; } .not { fill: #fca5a5; }
+      .note { fill: #111827; stroke: #334155; }
+    }
+  </style>
+  <defs>
+    <marker id="ma" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="af"/></marker>
+    <marker id="mb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="bf"/></marker>
+    <marker id="ms" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="sf"/></marker>
+  </defs>
+  <rect class="bg" width="1200" height="640" rx="18"/>
+  <text x="60" y="46" class="t" font-size="22" font-weight="700">Two pushes, one winner, no lock</text>
+  <text x="60" y="72" class="m" font-size="14.5">Alice and Bob both move main from commit A at the same moment. S3's conditional write is the referee.</text>
+
+  <!-- lane heads -->
+  <rect x="80" y="96" width="220" height="50" rx="10" class="a" stroke-width="2"/>
+  <text x="190" y="118" class="at" font-size="15" font-weight="700" text-anchor="middle">Alice's push</text>
+  <text x="190" y="136" class="m" font-size="12" text-anchor="middle">λ Commit · main: A → B</text>
+  <rect x="490" y="96" width="220" height="50" rx="10" class="s" stroke-width="2"/>
+  <text x="600" y="118" class="st" font-size="15" font-weight="700" text-anchor="middle">S3</text>
+  <text x="600" y="136" class="m code" font-size="12" text-anchor="middle">&lt;repo&gt;/refs.json</text>
+  <rect x="900" y="96" width="220" height="50" rx="10" class="b" stroke-width="2"/>
+  <text x="1010" y="118" class="bt" font-size="15" font-weight="700" text-anchor="middle">Bob's push</text>
+  <text x="1010" y="136" class="m" font-size="12" text-anchor="middle">λ Commit · main: A → C</text>
+  <line x1="190" y1="146" x2="190" y2="520" class="lane"/>
+  <line x1="600" y1="146" x2="600" y2="520" class="lane"/>
+  <line x1="1010" y1="146" x2="1010" y2="520" class="lane"/>
+
+  <!-- 1. both read -->
+  <text x="60" y="186" class="m" font-size="13" font-weight="700">1</text>
+  <line x1="596" y1="180" x2="196" y2="180" class="ss" stroke-width="2" marker-end="url(#ms)"/>
+  <line x1="604" y1="180" x2="1004" y2="180" class="ss" stroke-width="2" marker-end="url(#ms)"/>
+  <text x="395" y="172" class="t code" font-size="13" text-anchor="middle">main = A   ETag "e1"</text>
+  <text x="805" y="172" class="t code" font-size="13" text-anchor="middle">main = A   ETag "e1"</text>
+  <text x="395" y="198" class="m" font-size="12" text-anchor="middle">both read the same version</text>
+  <text x="805" y="198" class="m" font-size="12" text-anchor="middle">both read the same version</text>
+
+  <!-- 2. alice writes -->
+  <text x="60" y="256" class="m" font-size="13" font-weight="700">2</text>
+  <line x1="194" y1="250" x2="560" y2="250" class="as" stroke-width="2.5" marker-end="url(#ma)"/>
+  <text x="377" y="240" class="at code" font-size="13" text-anchor="middle">PUT main = B   If-Match: "e1"</text>
+  <rect x="520" y="262" width="160" height="40" rx="8" class="ok" stroke-width="1.5"/>
+  <text x="600" y="281" class="okt" font-size="13.5" font-weight="700" text-anchor="middle">✓ 200 OK</text>
+  <text x="600" y="296" class="m" font-size="11.5" text-anchor="middle">now main = B, ETag "e2"</text>
+
+  <!-- 3. bob writes, too late -->
+  <text x="60" y="336" class="m" font-size="13" font-weight="700">3</text>
+  <line x1="1006" y1="330" x2="640" y2="330" class="bs" stroke-width="2.5" marker-end="url(#mb)"/>
+  <text x="823" y="320" class="bt code" font-size="13" text-anchor="middle">PUT main = C   If-Match: "e1"</text>
+  <rect x="500" y="342" width="200" height="40" rx="8" class="no" stroke-width="1.5"/>
+  <text x="600" y="361" class="not" font-size="13.5" font-weight="700" text-anchor="middle">✗ 412 Precondition Failed</text>
+  <text x="600" y="376" class="m" font-size="11.5" text-anchor="middle">"e1" is no longer current</text>
+
+  <!-- 4. bob re-reads and re-checks -->
+  <text x="60" y="426" class="m" font-size="13" font-weight="700">4</text>
+  <line x1="604" y1="420" x2="1004" y2="420" class="ss" stroke-width="2" marker-end="url(#ms)"/>
+  <text x="805" y="412" class="t code" font-size="13" text-anchor="middle">re-read: main = B   ETag "e2"</text>
+  <rect x="860" y="440" width="300" height="64" rx="8" class="no" stroke-width="1.5"/>
+  <text x="1010" y="464" class="not" font-size="13.5" font-weight="700" text-anchor="middle">Is B an ancestor of C? No.</text>
+  <text x="1010" y="486" class="t" font-size="12.5" text-anchor="middle">Refused: Bob pulls, rebases, pushes again</text>
+  <rect x="80" y="440" width="220" height="64" rx="8" class="ok" stroke-width="1.5"/>
+  <text x="190" y="464" class="okt" font-size="13.5" font-weight="700" text-anchor="middle">Alice's push is done</text>
+  <text x="190" y="486" class="t" font-size="12.5" text-anchor="middle">main = B</text>
+
+  <!-- notes -->
+  <rect x="60" y="540" width="1080" height="76" rx="12" class="note" stroke-width="1.5"/>
+  <text x="84" y="572" class="t" font-size="14"><tspan font-weight="700">No database, no lock service.</tspan> S3 checks the ETag and applies the write atomically, so exactly one push wins.</text>
+  <text x="84" y="598" class="m" font-size="13">Had Bob pushed a <tspan font-style="italic">different</tspan> branch, step 4 would pass and his retry would succeed: all branches share one refs.json.</text>
+</svg>

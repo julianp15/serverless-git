@@ -15,6 +15,10 @@ git push origin main
 This is a skeleton, not a product. It works end to end against a local
 filesystem backend and a fake S3 (moto). It has **not** been deployed to AWS.
 
+![Demo: Alice pushes and her push is verified in 9 pieces, Bob clones, Bob's out-of-date push is refused, then he rebases and pushes](docs/demo.gif)
+
+<sub>Recorded with [VHS](https://github.com/charmbracelet/vhs) against the local backend: `DEMO=/tmp/s3l-demo docs/demo/setup.sh && DEMO=/tmp/s3l-demo vhs docs/demo/demo.tape`</sub>
+
 ## How we got around Lambda's limits
 
 Version 0.1 worked, but each piece had a ceiling. This table lists each old
@@ -29,30 +33,22 @@ limit and what replaced it. The rest of this README describes the current design
 | 5 | **Fetch got slower with every push.** Every push added a pack, and nothing merged them. | Clone time and request count grew with the number of pushes ever made. | **Compaction Lambda** (`pipeline.compact`). When a push leaves ≥ 8 small packs, the state machine starts compaction in the background. It joins them into one pack; that's valid because pack delta offsets are relative. `packs.json` records which old packs each merged pack `contains`, so clients that already have them skip it. Old packs are deleted only after a 1-hour grace period, so in-flight downloads finish. |
 | 6 | **Multi-branch pushes could half-succeed.** Each branch was its own S3 object with its own conditional write. | `git push origin main topic` could move `topic` and fail on `main`. | **All refs in one `refs.json`, updated with one compare-and-swap** (`s3l/repo.py`). A push moves all its branches or none. When the CAS loses because someone pushed *another* branch, the server re-reads, re-checks and retries, so unrelated pushes don't fail each other. |
 | 7 | **Packs from rejected pushes stayed forever.** | Wasted storage. | Uploads land in `incoming/`, which a **bucket lifecycle rule** expires after 2 days, along with stuck multipart uploads. A cheap "is the client's view stale?" check runs before anything is copied, so the most common rejection (someone pushed first) leaves nothing behind. |
+| 8 | **An out-of-date push uploaded everything, then got refused.** | Bob's push re-sent all 31 commits, only for the server to say "fetch first". | The client now refuses a push that's behind **before uploading anything**, and counts commits it already fetched from the remote as ones the server has, so a retry after `pull --rebase` sends only the new commit. The server still checks everything. |
 | — | **Lambda's 6 MB invoke payload** | (Never actually hit.) | Pack data has always gone straight to S3. Lambdas and Step Functions only pass small JSON (ids, keys, counts). |
 
 ## Architecture
 
-```
- developer laptop                                   AWS
- ┌───────────────────────┐   list / fetch   ┌──────────────────────────────────────┐
- │ git                   ├──── GET ────────▶│ S3 bucket                            │
- │  └─ git-remote-s3l    │                  │  <repo>/refs.json      all refs, 1 CAS│
- │                       │                  │  <repo>/packs.json     pack list      │
- │ push:                 │                  │  <repo>/packs/<id>.pack               │
- │  1. pack-objects to   │                  │  <repo>/graph/<xx>.json commit graph  │
- │     temp files:       │  multipart PUT   │  incoming/<repo>/<push>/  ◀── clients │
- │     commits.pack      ├─────────────────▶│  work/<repo>/<push>/      scratch     │
- │     data.pack         │                  └──────────────────▲───────────────────┘
- │  2. cut into pieces   │                                     │ only the Lambdas
- │  3. manifest.json     │  StartExecution  ┌──────────────────┴───────────────────┐
- │  4. start + wait      ├─────────────────▶│ Step Functions: s3l-push              │
- └───────────────────────┘                  │  Plan ─▶ VerifyPieces ─▶ Commit ─┬─▶ ✓│
-                                            │          (Distributed    │       │    │
-                                            │           Map, 1 Lambda  │  Compact   │
-                                            │           per piece)     │  (async)   │
-                                            └──────────────────────────────────────┘
-```
+![Architecture: the laptop uploads to incoming/ and starts the Step Functions pipeline; Lambdas verify and publish into the repo; clones read S3 directly](docs/architecture.svg)
+
+### One push, checked in pieces
+
+![Each pack is cut between objects, and every piece is checked by its own Lambda in parallel, then one Commit step moves the branches](docs/pieces.svg)
+
+### Two pushes at once
+
+![Two pushes race; S3's conditional write lets one win and the other is refused after re-checking](docs/race.svg)
+
+The diagrams follow your system's light or dark mode.
 
 **Push** (all refs in one push):
 1. The client writes two packs to temp files:
@@ -161,7 +157,8 @@ Settings (environment variables):
   - the pipeline through the real Lambda handlers.
 - `test_e2e.py`: **real `git`** with 300-byte pieces, so every push is split many ways:
   - push, clone, fetch, branches;
-  - a non-fast-forward push rejected, then fixed with `pull --rebase`;
+  - an out-of-date push refused before uploading anything, then fixed with
+    `pull --rebase` (and the retry sends only the one new commit);
   - an all-or-nothing multi-branch push;
   - clone and pull after compaction, then `git fsck --strict`.
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import time
 from typing import List
 
@@ -28,6 +29,10 @@ def runner_spec() -> str:
     raise SystemExit("s3l: set S3L_PUSH_RUNNER=sfn:<state machine ARN> (see README)")
 
 
+def _count(n: int, one: str, many: str = "") -> str:
+    return "%d %s" % (n, one if n == 1 else (many or one + "s"))
+
+
 def _fail(updates: List[dict], msg: str) -> List[dict]:
     return [{"ref": u["ref"], "ok": False, "error": msg} for u in updates]
 
@@ -42,6 +47,10 @@ def run_push(storage: Storage, repo: str, push_id: str, updates: List[dict]) -> 
         raise ValueError("unknown S3L_PUSH_RUNNER: %r" % spec)
     if "results" not in out:
         return _fail(updates, out.get("error") or "push failed")
+    if all(r["ok"] for r in out["results"]) and "pieces" in out:
+        sys.stderr.write("s3l: verified %s in parallel (%s); moved %s in one write\n" % (
+            _count(out["pieces"], "piece"), _count(out["commits"], "new commit"),
+            _count(len(out["results"]), "branch", "branches")))
     return out["results"]
 
 

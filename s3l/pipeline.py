@@ -194,9 +194,11 @@ def commit(storage: Storage, repo: str, push_id: str) -> dict:
         return _reject(repo, updates, str(e))
 
     commits: Dict[str, List[str]] = {}
+    pieces = 0
     for pk in packs:
         seen = 0
         piece_keys = storage.list(work + "pieces/%s-" % pk["name"])
+        pieces += len(piece_keys)
         for k in piece_keys:
             r = _json(storage, k)
             if r["error"]:
@@ -229,7 +231,8 @@ def commit(storage: Storage, repo: str, push_id: str) -> dict:
     results = apply_updates(storage, repo, updates, graph)
     manifest, _ = read_packs(storage, repo)
     small = [x for x in manifest["packs"] if x["size"] < COMPACT_SMALL]
-    return {"repo": repo, "results": results, "compact": len(small) >= COMPACT_MIN_PACKS}
+    return {"repo": repo, "results": results, "pieces": pieces, "commits": len(commits),
+            "compact": len(small) >= COMPACT_MIN_PACKS}
 
 
 # ---- compact ---------------------------------------------------------------------
