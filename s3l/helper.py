@@ -3,24 +3,38 @@
 Git runs ``git-remote-s3l <remote-name> <url>`` and talks to it over stdin/stdout
 (see ``gitremote-helpers(7)``). We implement: capabilities, list, fetch, push.
 
-* list  -> read ref objects straight from storage
-* fetch -> download packfiles not seen before, ``git index-pack`` them locally
-* push  -> ``git pack-objects`` the new commits, upload the pack + commit index
-           straight to storage, then ask the ref updater (Lambda) to move the ref
+* list  -> one GET of <repo>/refs.json
+* fetch -> read <repo>/packs.json, stream each pack we don't have to a temp
+           file and ``git index-pack`` it (no pack is ever held in memory)
+* push  -> all refs in one push:
+           1. ``git pack-objects`` writes two packs to temp files: the new commits
+              (no deltas, so the server can hash and check each one) and
+              everything else (trees and blobs, fully delta-compressed);
+           2. ``git index-pack`` tells us where each object starts, and we cut
+              each pack into ~64 MiB pieces on object boundaries;
+           3. the packs are streamed to incoming/ with S3 multipart uploads;
+           4. the server pipeline verifies the pieces in parallel and moves all
+              refs at once (or none).
 """
 
 from __future__ import annotations
 
-import hashlib
+import json
 import os
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
+import tempfile
+import uuid
 from typing import List, Tuple
 
-from .repo import ZERO, read_head, read_refs
-from .storage import Storage, storage_for_bucket
-from .updater import request_updates
+from .pack import HEADER_SIZE, TRAILER_SIZE
+from .pipeline import incoming_prefix
+from .repo import ZERO, read_packs, read_state
+from .storage import DEFAULT_PART_SIZE, Storage, storage_for_bucket
+from .updater import run_push
+
+PIECE_SIZE = int(os.environ.get("S3L_PIECE_SIZE", 64 * 1024 * 1024))
+PART_SIZE = int(os.environ.get("S3L_PART_SIZE", DEFAULT_PART_SIZE))
 
 
 def log(msg: str) -> None:
@@ -31,7 +45,7 @@ def log(msg: str) -> None:
 def parse_url(url: str) -> Tuple[str, str]:
     if not url.startswith("s3l://"):
         raise SystemExit("s3l: url must look like s3l://bucket/repo")
-    rest = url[len("s3l://") :].strip("/")
+    rest = url[len("s3l://"):].strip("/")
     bucket, _, repo = rest.partition("/")
     if not bucket or not repo:
         raise SystemExit("s3l: url must look like s3l://bucket/repo")
@@ -39,20 +53,41 @@ def parse_url(url: str) -> Tuple[str, str]:
 
 
 def git(*args: str, input: bytes = None) -> bytes:
-    return subprocess.run(
-        ["git", *args], input=input, stdout=subprocess.PIPE, check=True
-    ).stdout
+    return subprocess.run(["git", *args], input=input, stdout=subprocess.PIPE, check=True).stdout
 
 
 def local_has(sha: str) -> bool:
-    return (
-        subprocess.run(
-            ["git", "cat-file", "-e", sha + "^{commit}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ).returncode
-        == 0
-    )
+    return subprocess.run(
+        ["git", "cat-file", "-e", sha + "^{commit}"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+
+def pack_to_file(objects: List[str], path: str, *, no_deltas: bool) -> None:
+    """Run git pack-objects on a list of object lines, streaming to ``path``."""
+    args = ["git", "pack-objects", "--stdout", "-q"]
+    if no_deltas:
+        args += ["--window=0", "--no-reuse-delta"]
+    with open(path, "wb") as out:
+        subprocess.run(args, input=("\n".join(objects) + "\n").encode(), stdout=out, check=True)
+
+
+def plan_pieces(pack_path: str, piece_size: int) -> List[List[int]]:
+    """Cut a pack into byte ranges of about ``piece_size``, each starting and
+    ending exactly on object boundaries. ``git index-pack`` gives the offsets."""
+    idx = pack_path[:-5] + ".idx"
+    subprocess.run(["git", "index-pack", "-o", idx, pack_path], stdout=subprocess.DEVNULL, check=True)
+    with open(idx, "rb") as f:
+        listing = git("show-index", input=f.read()).decode()
+    offsets = sorted(int(line.split()[0]) for line in listing.splitlines() if line.strip())
+    end = os.path.getsize(pack_path) - TRAILER_SIZE
+    if not offsets:
+        return []
+    cuts = [HEADER_SIZE]
+    for off in offsets[1:]:
+        if off - cuts[-1] >= piece_size:
+            cuts.append(off)
+    return [[a, b] for a, b in zip(cuts, cuts[1:] + [end])]
 
 
 class Helper:
@@ -81,13 +116,9 @@ class Helper:
             elif line in ("list", "list for-push"):
                 self.cmd_list()
             elif line.startswith("fetch "):
-                batch = [line]
-                batch += self._read_batch(stdin)
-                self.cmd_fetch(batch)
+                self.cmd_fetch([line] + self._read_batch(stdin))
             elif line.startswith("push "):
-                batch = [line]
-                batch += self._read_batch(stdin)
-                self.cmd_push(batch)
+                self.cmd_push([line] + self._read_batch(stdin))
             else:
                 raise SystemExit("s3l: unsupported command: %s" % line)
 
@@ -100,17 +131,21 @@ class Helper:
                 return lines
             lines.append(line)
 
-    # ---- commands ----------------------------------------------------------
+    # ---- list --------------------------------------------------------------
     def cmd_list(self) -> None:
-        refs = read_refs(self.storage, self.repo)
-        for name, (sha, _) in sorted(refs.items()):
+        state, _ = read_state(self.storage, self.repo)
+        refs = state["refs"]
+        for name, sha in sorted(refs.items()):
             self.write("%s %s\n" % (sha, name))
-        head = read_head(self.storage, self.repo)
+        head = state.get("head")
         if head and head in refs:
             self.write("@%s HEAD\n" % head)
         self.write("\n")
 
+    # ---- fetch -------------------------------------------------------------
     def _state_file(self) -> str:
+        import hashlib
+
         git_dir = os.environ.get("GIT_DIR") or git("rev-parse", "--git-dir").decode().strip()
         d = os.path.join(git_dir, "s3l")
         os.makedirs(d, exist_ok=True)
@@ -122,74 +157,87 @@ class Helper:
         if os.path.exists(state):
             with open(state) as f:
                 seen = set(f.read().split())
-        packs = [k for k in self.storage.list("%s/packs/" % self.repo) if k.endswith(".pack")]
-        new = [k for k in packs if k.rsplit("/", 1)[1] not in seen]
-        for key in new:
-            data, _ = self.storage.get(key)
-            subprocess.run(
-                ["git", "index-pack", "--stdin"],
-                input=data,
-                stdout=subprocess.DEVNULL,
-                check=True,
-            )
+        manifest, _ = read_packs(self.storage, self.repo)
+        fetched = 0
+        for entry in manifest["packs"]:
+            names = set(entry["contains"]) | {entry["name"]}
+            if set(entry["contains"]) <= seen:
+                continue  # already have everything in it (e.g. a merged pack)
+            with tempfile.TemporaryFile() as tmp:
+                self.storage.download_file("%s/packs/%s.pack" % (self.repo, entry["name"]), tmp)
+                tmp.seek(0)
+                subprocess.run(["git", "index-pack", "--stdin"], stdin=tmp,
+                               stdout=subprocess.DEVNULL, check=True)
             with open(state, "a") as f:
-                f.write(key.rsplit("/", 1)[1] + "\n")
-        if new:
-            log("fetched %d pack(s)" % len(new))
+                f.write("".join(n + "\n" for n in sorted(names - seen)))
+            seen |= names
+            fetched += 1
+        if fetched:
+            log("fetched %d pack(s)" % fetched)
         self.write("\n")
 
-    def _upload(self, new: str, have: List[str]) -> None:
-        """Upload everything reachable from ``new`` that the remote doesn't have."""
-        revs = [new] + ["^" + h for h in have]
-        graph = git("rev-list", "--parents", "--stdin", input="\n".join(revs).encode() + b"\n")
-        lines = [l.split() for l in graph.decode().splitlines() if l.strip()]
-        if not lines:
-            return
-        pack = git(
-            "pack-objects", "--revs", "--stdout", "-q",
-            input="\n".join(revs).encode() + b"\n",
-        )
-        pack_key = "%s/packs/%s.pack" % (self.repo, hashlib.sha1(pack).hexdigest())
-        self.storage.put(pack_key, pack)
-        # Commit index goes in AFTER the pack, so an index entry implies the objects exist.
-        def put_commit(parts):
-            sha, parents = parts[0], parts[1:]
-            self.storage.put("%s/commits/%s" % (self.repo, sha), " ".join(parents).encode())
-
-        with ThreadPoolExecutor(max_workers=16) as pool:
-            list(pool.map(put_commit, lines))
-        log("uploaded %d commit(s), pack %d bytes" % (len(lines), len(pack)))
+    # ---- push --------------------------------------------------------------
+    def _upload(self, push_id: str, news: List[str], have: List[str]) -> List[dict]:
+        """Write and upload the packs for everything in ``news`` the remote lacks.
+        Returns the manifest's pack list."""
+        revs = ("\n".join(news + ["^" + h for h in have]) + "\n").encode()
+        commits = git("rev-list", "--stdin", input=revs).decode().split()
+        commit_set = set(commits)
+        objects = [
+            line for line in git("rev-list", "--objects", "--stdin", input=revs).decode().splitlines()
+            if line.strip() and line.split()[0] not in commit_set
+        ]
+        packs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, objs, no_deltas in (("commits.pack", commits, True), ("data.pack", objects, False)):
+                if not objs:
+                    continue
+                path = os.path.join(tmp, name)
+                pack_to_file(objs, path, no_deltas=no_deltas)
+                pieces = plan_pieces(path, PIECE_SIZE)
+                with open(path, "rb") as f:
+                    self.storage.put_file(incoming_prefix(self.repo, push_id) + name, f, part_size=PART_SIZE)
+                packs.append({"name": name, "pieces": pieces})
+                log("uploaded %s: %d objects, %d bytes, %d piece(s)"
+                    % (name, len(objs), os.path.getsize(path), len(pieces)))
+        return packs
 
     def cmd_push(self, lines: List[str]) -> None:
-        remote = read_refs(self.storage, self.repo)
-        have = sorted({sha for sha, _ in remote.values() if local_has(sha)})
+        remote = read_state(self.storage, self.repo)[0]["refs"]
+        have = sorted({sha for sha in remote.values() if local_has(sha)})
+        updates, replies = [], {}
         for line in lines:
-            spec = line[len("push ") :]
+            spec = line[len("push "):]
             force = spec.startswith("+")
             src, _, dst = spec.lstrip("+").partition(":")
             if not src:
-                self.write("error %s deleting refs is not supported\n" % dst)
+                replies[dst] = "error %s deleting refs is not supported" % dst
                 continue
             try:
-                new = git("rev-parse", "--verify", src + "^{commit}").decode().strip()
                 if git("cat-file", "-t", src).decode().strip() != "commit":
                     raise ValueError("only refs that point at commits are supported")
-                self._upload(new, have)
-            except Exception as e:  # noqa: BLE001 - report to git, keep going
-                self.write("error %s %s\n" % (dst, str(e).replace("\n", " ")))
+                new = git("rev-parse", "--verify", src + "^{commit}").decode().strip()
+            except Exception as e:  # noqa: BLE001 - report to git
+                replies[dst] = "error %s %s" % (dst, str(e).replace("\n", " "))
                 continue
-            old = remote.get(dst, (ZERO, None))[0]
-            result = request_updates(
-                self.storage,
-                self.bucket,
-                self.repo,
-                [{"ref": dst, "old": old, "new": new, "force": force}],
-            )[0]
-            if result["ok"]:
-                have.append(new)
-                self.write("ok %s\n" % dst)
-            else:
-                self.write("error %s %s\n" % (dst, result["error"]))
+            updates.append({"ref": dst, "old": remote.get(dst, ZERO), "new": new, "force": force})
+
+        if updates:
+            push_id = uuid.uuid4().hex
+            try:
+                packs = self._upload(push_id, [u["new"] for u in updates], have)
+                manifest = {"packs": packs, "updates": updates}
+                self.storage.put(incoming_prefix(self.repo, push_id) + "manifest.json",
+                                 json.dumps(manifest).encode())
+                results = run_push(self.storage, self.repo, push_id, updates)
+            except Exception as e:  # noqa: BLE001
+                results = [{"ref": u["ref"], "ok": False, "error": str(e).replace("\n", " ")} for u in updates]
+            for r in results:
+                replies[r["ref"]] = "ok %s" % r["ref"] if r["ok"] else "error %s %s" % (r["ref"], r["error"])
+
+        for line in lines:
+            dst = line[len("push "):].lstrip("+").partition(":")[2]
+            self.write(replies.get(dst, "error %s not processed" % dst) + "\n")
         self.write("\n")
 
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "serverless-git"
-version = "0.1.0"
+version = "0.2.0"
 description = "Proof of concept: Git hosting on S3 + Lambda, no servers"
 license = { text = "MIT" }
 requires-python = ">=3.9"

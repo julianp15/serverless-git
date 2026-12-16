@@ -1,8 +1,9 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  serverless-git (POC): an S3 bucket holding Git repos and one Lambda that is the
-  only writer of refs. Build with scripts/package_lambda.sh, then sam deploy.
+  serverless-git (POC): an S3 bucket holding Git repos, and a Step Functions
+  pipeline of Lambdas that verifies pushes in parallel pieces and is the only
+  writer of refs. Build with scripts/package_lambda.sh, then sam deploy.
   NOT deployed by this repo; review before using.
 
 Parameters:
@@ -10,13 +11,22 @@ Parameters:
     Type: String
     Description: Globally unique S3 bucket name for repo storage
 
+Globals:
+  Function:
+    CodeUri: build/lambda/
+    Runtime: python3.12
+    Architectures: [arm64]
+    Environment:
+      Variables:
+        BUCKET: !Ref BucketName
+
 Resources:
   RepoBucket:
     Type: AWS::S3::Bucket
     Properties:
       BucketName: !Ref BucketName
       VersioningConfiguration:
-        Status: Enabled          # old ref values are recoverable
+        Status: Enabled          # old refs.json versions are recoverable
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         BlockPublicPolicy: true
@@ -26,26 +36,168 @@ Resources:
         ServerSideEncryptionConfiguration:
           - ServerSideEncryptionByDefault:
               SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          # Uploads for pushes that were rejected or abandoned clean themselves up.
+          - Id: expire-incoming
+            Prefix: incoming/
+            Status: Enabled
+            ExpirationInDays: 2
+            NoncurrentVersionExpiration: { NoncurrentDays: 1 }
+          - Id: expire-work
+            Prefix: work/
+            Status: Enabled
+            ExpirationInDays: 2
+            NoncurrentVersionExpiration: { NoncurrentDays: 1 }
+          - Id: abort-stuck-multipart-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 }
 
-  RefUpdaterFunction:
+  PlanFunction:
     Type: AWS::Serverless::Function
     Properties:
-      FunctionName: s3l-ref-updater
-      CodeUri: build/lambda/
-      Handler: handler.handler
-      Runtime: python3.12
-      Timeout: 30
+      FunctionName: s3l-plan
+      Handler: handler.plan_handler
+      Timeout: 60
       MemorySize: 256
-      Environment:
-        Variables:
-          BUCKET: !Ref RepoBucket
       Policies:
-        - S3CrudPolicy:
-            BucketName: !Ref RepoBucket
+        - S3CrudPolicy: { BucketName: !Ref BucketName }
+
+  # Runs once per piece (~64 MiB of pack), up to MaxConcurrency at a time.
+  # Streams its byte range; memory use doesn't grow with piece or object size.
+  VerifyFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: s3l-verify-piece
+      Handler: handler.verify_handler
+      Timeout: 300
+      MemorySize: 1024
+      Policies:
+        - S3CrudPolicy: { BucketName: !Ref BucketName }
+
+  CommitFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: s3l-commit
+      Handler: handler.commit_handler
+      Timeout: 900
+      MemorySize: 1024
+      Policies:
+        - S3CrudPolicy: { BucketName: !Ref BucketName }
+
+  CompactFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: s3l-compact
+      Handler: handler.compact_handler
+      Timeout: 900
+      MemorySize: 1024
+      EphemeralStorage: { Size: 4096 }   # merged pack is built on /tmp
+      Policies:
+        - S3CrudPolicy: { BucketName: !Ref BucketName }
+
+  PushStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: s3l-push
+      Type: STANDARD
+      Policies:
+        - LambdaInvokePolicy: { FunctionName: !Ref PlanFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref VerifyFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref CommitFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref CompactFunction }
+        - S3ReadPolicy: { BucketName: !Ref BucketName }   # Distributed Map reads tasks.json
+        - Statement:
+            # A Distributed Map runs each piece as a child execution.
+            - Effect: Allow
+              Action: [states:StartExecution]
+              Resource: !Sub "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:s3l-push"
+            - Effect: Allow
+              Action: [states:DescribeExecution, states:StopExecution]
+              Resource: !Sub "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:s3l-push/*"
+      Definition:
+        Comment: Verify a push in parallel pieces, then move its refs all at once.
+        StartAt: Plan
+        States:
+          Plan:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: !GetAtt PlanFunction.Arn
+              Payload.$: "$"
+            OutputPath: "$.Payload"
+            Retry:
+              - ErrorEquals: [Lambda.ServiceException, Lambda.TooManyRequestsException]
+                MaxAttempts: 3
+            Next: AnyPieces
+          AnyPieces:
+            Type: Choice
+            Choices:
+              - Variable: "$.pieces"
+                NumericGreaterThan: 0
+                Next: VerifyPieces
+            Default: Commit
+          VerifyPieces:
+            Type: Map
+            ItemReader:
+              Resource: arn:aws:states:::s3:getObject
+              ReaderConfig: { InputType: JSON }
+              Parameters:
+                Bucket.$: "$.bucket"
+                Key.$: "$.tasks_key"
+            MaxConcurrency: 100
+            ItemProcessor:
+              ProcessorConfig: { Mode: DISTRIBUTED, ExecutionType: EXPRESS }
+              StartAt: VerifyPiece
+              States:
+                VerifyPiece:
+                  Type: Task
+                  Resource: arn:aws:states:::lambda:invoke
+                  Parameters:
+                    FunctionName: !GetAtt VerifyFunction.Arn
+                    Payload.$: "$"
+                  OutputPath: "$.Payload"
+                  Retry:
+                    - ErrorEquals: [Lambda.ServiceException, Lambda.TooManyRequestsException]
+                      MaxAttempts: 5
+                  End: true
+            # Each piece writes its findings to S3; nothing big flows through here.
+            ResultPath: null
+            Next: Commit
+          Commit:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: !GetAtt CommitFunction.Arn
+              Payload:
+                repo.$: "$.repo"
+                push_id.$: "$.push_id"
+            OutputPath: "$.Payload"
+            Next: NeedsCompaction
+          NeedsCompaction:
+            Type: Choice
+            Choices:
+              - Variable: "$.compact"
+                BooleanEquals: true
+                Next: StartCompaction
+            Default: Done
+          StartCompaction:
+            # Fire and forget: the push is already done, don't make the client wait.
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: !GetAtt CompactFunction.Arn
+              InvocationType: Event
+              Payload:
+                repo.$: "$.repo"
+            ResultPath: null
+            Next: Done
+          Done:
+            Type: Succeed
 
   # Attach this to the IAM users/roles that should be able to push.
-  # Clients can read everything and upload packs + commit index entries,
-  # but can NOT write refs/ or HEAD directly: only the Lambda can.
+  # Clients can read the bucket and upload under incoming/ ONLY. Refs, the
+  # commit graph and published packs are written only by the Lambdas above.
   GitClientPolicy:
     Type: AWS::IAM::ManagedPolicy
     Properties:
@@ -59,18 +211,20 @@ Resources:
             Action: [s3:GetObject]
             Resource: !Sub "${RepoBucket.Arn}/*"
           - Effect: Allow
-            Action: [s3:PutObject]
-            Resource:
-              - !Sub "${RepoBucket.Arn}/*/packs/*"
-              - !Sub "${RepoBucket.Arn}/*/commits/*"
+            Action: [s3:PutObject, s3:AbortMultipartUpload]   # PutObject covers multipart parts
+            Resource: !Sub "${RepoBucket.Arn}/incoming/*"
           - Effect: Allow
-            Action: [lambda:InvokeFunction]
-            Resource: !GetAtt RefUpdaterFunction.Arn
+            Action: [states:StartExecution]
+            Resource: !Ref PushStateMachine
+          - Effect: Allow
+            Action: [states:DescribeExecution]
+            Resource: !Sub "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:s3l-push:*"
 
 Outputs:
   Bucket:
     Value: !Ref RepoBucket
-  RefUpdater:
-    Value: !Ref RefUpdaterFunction
+  PushStateMachineArn:
+    Description: Set S3L_PUSH_RUNNER=sfn:<this> on clients
+    Value: !Ref PushStateMachine
   ClientPolicyArn:
     Value: !Ref GitClientPolicy

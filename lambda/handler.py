@@ -1,38 +1,46 @@
-"""AWS Lambda entry point: the ONLY writer of refs.
+"""AWS Lambda entry points for the push pipeline (see s3l/pipeline.py).
 
-Event:   {"repo": "team/project", "updates": [{"ref", "old", "new", "force"}]}
-Returns: {"results": [{"ref", "ok", "error"}]}
+One code bundle, four handlers, each wired up in template.yaml:
 
-The bucket comes from the BUCKET env var (set by template.yaml). Clients may
-pass "bucket" too, but it must match, so one function can't be pointed at an
-arbitrary bucket.
+  plan_handler     {"repo", "push_id"}            -> {"tasks_key", "pieces", ...}
+  verify_handler   one task from tasks.json        -> {"ok", "objects"}
+  commit_handler   {"repo", "push_id"}            -> {"results": [...], "compact": bool}
+  compact_handler  {"repo"}                       -> {"merged", "deleted"}
+
+These are the ONLY writers of refs, the commit graph and published packs.
+The bucket comes from the BUCKET env var, never from the event.
 """
 
 import os
-import re
 
-from s3l.repo import apply_updates
+from s3l import pipeline
 from s3l.storage import S3Storage
 
-_REPO = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$")
 _storage = None
 
 
-def _get_storage():
+def _get_storage(storage=None):
     global _storage
+    if storage is not None:
+        return storage
     if _storage is None:
         _storage = S3Storage(os.environ["BUCKET"])
     return _storage
 
 
-def handler(event, context=None, storage=None):
-    bucket = os.environ.get("BUCKET")
-    repo = event.get("repo", "")
-    if not _REPO.match(repo) or ".." in repo.split("/"):
-        return {"error": "invalid repo name"}
-    if event.get("bucket") and event["bucket"] != bucket:
-        return {"error": "wrong bucket for this function"}
-    updates = event.get("updates") or []
-    if not isinstance(updates, list) or len(updates) > 100:
-        return {"error": "updates must be a list of at most 100 items"}
-    return {"results": apply_updates(storage or _get_storage(), repo, updates)}
+def plan_handler(event, context=None, storage=None):
+    out = pipeline.plan(_get_storage(storage), event.get("repo", ""), event.get("push_id", ""))
+    out["bucket"] = os.environ.get("BUCKET")  # for the Distributed Map's ItemReader
+    return out
+
+
+def verify_handler(event, context=None, storage=None):
+    return pipeline.verify_piece(_get_storage(storage), event)
+
+
+def commit_handler(event, context=None, storage=None):
+    return pipeline.commit(_get_storage(storage), event.get("repo", ""), event.get("push_id", ""))
+
+
+def compact_handler(event, context=None, storage=None):
+    return pipeline.compact(_get_storage(storage), event.get("repo", ""))
