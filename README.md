@@ -1,6 +1,7 @@
 # serverless-git
 
-A proof of concept: **Git hosting with no servers.** Repo data lives in S3, and
+**An experiment to push AWS Lambda to its limits**, by building something Lambda
+seems badly suited for: **Git hosting with no servers.** Repo data lives in S3, and
 reads go straight to S3. Pushes are checked by a **Step Functions pipeline of
 small Lambdas**. It splits each push into pieces, verifies them in parallel, and
 then moves all the branches in one **S3 conditional write**. Two pushes at the
@@ -12,7 +13,10 @@ git clone s3l://my-bucket/team/project
 git push origin main
 ```
 
-This is a skeleton, not a product. It works end to end against a local
+This isn't meant to replace GitHub. The point is to see how far small, short-lived
+functions can go on a job that needs big uploads, long checks and safe concurrent
+writes (see [How we got around Lambda's limits](#how-we-got-around-lambdas-limits)).
+It's a skeleton, not a product. It works end to end against a local
 filesystem backend and a fake S3 (moto). It has **not** been deployed to AWS.
 
 ![Demo: Alice pushes and her push is verified in 9 pieces, Bob clones, Bob's out-of-date push is refused, then he rebases and pushes](docs/demo.gif)
